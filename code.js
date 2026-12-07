@@ -523,6 +523,16 @@ async function exportVariables() {
     return out;
 }
 // ─── Export text styles ───────────────────────────────────────────────────────
+// Raw Figma textCase -> CSS text-transform. Small caps is a font-variant in CSS,
+// not a text-transform, so it maps to "none" (the raw textCase value still carries it).
+function cssTextTransformFor(textCase) {
+    switch (textCase) {
+        case "UPPER": return "uppercase";
+        case "LOWER": return "lowercase";
+        case "TITLE": return "capitalize";
+        default: return "none";
+    }
+}
 async function exportTextStyles() {
     const styles = await figma.getLocalTextStylesAsync();
     return styles.map((s) => {
@@ -538,6 +548,8 @@ async function exportTextStyles() {
             fontSize: (_a = s.fontSize) !== null && _a !== void 0 ? _a : null,
             lineHeight: (typeof s.lineHeight === "object" && "unit" in s.lineHeight && s.lineHeight.unit !== "AUTO" && "value" in s.lineHeight) ? s.lineHeight.value : null,
             letterSpacing: (typeof s.letterSpacing === "object" && "value" in s.letterSpacing) ? s.letterSpacing.value : null,
+            textCase: s.textCase,
+            cssTextTransform: cssTextTransformFor(s.textCase),
             usage: s.description || "",
             contexts: [],
             allowed_components: []
