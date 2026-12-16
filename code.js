@@ -504,7 +504,50 @@ async function exportSvg(node) {
         return "";
     return exportSvgFromNode(node.children[0]);
 }
-// ─── Export variables ─────────────────────────────────────────────────────────
+const variableRefCache = new Map();
+const collectionNameCache = new Map();
+async function collectionNameFor(collectionId) {
+    var _a, _b;
+    const cached = collectionNameCache.get(collectionId);
+    if (cached !== undefined)
+        return cached;
+    let name = "";
+    try {
+        name = (_b = (_a = (await figma.variables.getVariableCollectionByIdAsync(collectionId))) === null || _a === void 0 ? void 0 : _a.name) !== null && _b !== void 0 ? _b : "";
+    }
+    catch (_c) {
+        name = "";
+    }
+    collectionNameCache.set(collectionId, name);
+    return name;
+}
+// Describes a variable by id; also works for library variables. A target that
+// can't be found yields an empty name and null collection rather than throwing.
+async function describeVariable(id) {
+    const cached = variableRefCache.get(id);
+    if (cached)
+        return cached;
+    let ref = { name: "", collectionId: null, collectionName: null };
+    try {
+        const v = await figma.variables.getVariableByIdAsync(id);
+        if (v) {
+            ref = { name: v.name, collectionId: v.variableCollectionId, collectionName: await collectionNameFor(v.variableCollectionId) };
+        }
+    }
+    catch (_a) {
+        // leave the empty ref
+    }
+    variableRefCache.set(id, ref);
+    return ref;
+}
+async function exportVariableValue(val) {
+    if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS") {
+        const alias = val;
+        const ref = await describeVariable(alias.id);
+        return { type: alias.type, id: alias.id, name: ref.name, collectionId: ref.collectionId, collectionName: ref.collectionName };
+    }
+    return val;
+}
 async function exportVariables() {
     const collections = await figma.variables.getLocalVariableCollectionsAsync();
     const allVars = await figma.variables.getLocalVariablesAsync();
@@ -517,7 +560,11 @@ async function exportVariables() {
         for (const v of allVars) {
             if (v.variableCollectionId !== col.id)
                 continue;
-            out.variables.push({ id: v.id, name: v.name, type: v.resolvedType, values: v.valuesByMode, description: v.description || "" });
+            const values = {};
+            for (const modeId of Object.keys(v.valuesByMode)) {
+                values[modeId] = await exportVariableValue(v.valuesByMode[modeId]);
+            }
+            out.variables.push({ id: v.id, name: v.name, type: v.resolvedType, values, description: v.description || "" });
         }
     }
     return out;
@@ -533,9 +580,21 @@ function cssTextTransformFor(textCase) {
         default: return "none";
     }
 }
+// The variable a text style's font family is bound to, if any. `fontFamily`
+// (the resolved value, in the file's current mode) stays as before; this adds
+// the binding so a generator can emit per-mode overrides.
+async function fontFamilyBinding(s) {
+    var _a;
+    const bound = (_a = s.boundVariables) === null || _a === void 0 ? void 0 : _a.fontFamily;
+    if (!bound || !bound.id)
+        return null;
+    const ref = await describeVariable(bound.id);
+    return { id: bound.id, name: ref.name, collectionId: ref.collectionId, collectionName: ref.collectionName };
+}
 async function exportTextStyles() {
     const styles = await figma.getLocalTextStylesAsync();
-    return styles.map((s) => {
+    const fontFamilyVariables = await Promise.all(styles.map((s) => fontFamilyBinding(s)));
+    return styles.map((s, i) => {
         var _a;
         return ({
             id: s.id,
@@ -544,6 +603,7 @@ async function exportTextStyles() {
             type: "TEXT",
             category: "typography",
             fontFamily: (typeof s.fontName === "object" && "family" in s.fontName) ? s.fontName.family : "",
+            fontFamilyVariable: fontFamilyVariables[i],
             fontStyle: (typeof s.fontName === "object" && "style" in s.fontName) ? s.fontName.style : "",
             fontSize: (_a = s.fontSize) !== null && _a !== void 0 ? _a : null,
             lineHeight: (typeof s.lineHeight === "object" && "unit" in s.lineHeight && s.lineHeight.unit !== "AUTO" && "value" in s.lineHeight) ? s.lineHeight.value : null,
