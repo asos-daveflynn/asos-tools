@@ -545,6 +545,60 @@ async function exportSvg(node: ComponentSetNode): Promise<string> {
 }
 
 // ─── Export variables ─────────────────────────────────────────────────────────
+// Every local collection, every mode of each collection and every variable is
+// exported generically — no collection or mode names or counts are assumed.
+// Hidden-from-publishing variables are local, so they are included. STRING
+// variables (e.g. a font-family) export as a plain string per mode.
+//
+// Aliases keep their original `type` and `id`, and additionally record the
+// target variable's name and collection, so cross-collection chains (e.g.
+// Colour -> Theme -> Colour source -> Global) can be followed without a
+// separate id lookup. Chains are not resolved here (so no loop/depth limit
+// applies); consumers walk them.
+type VariableRef = { name: string; collectionId: string | null; collectionName: string | null };
+const variableRefCache = new Map<string, VariableRef>();
+const collectionNameCache = new Map<string, string>();
+
+async function collectionNameFor(collectionId: string): Promise<string> {
+  const cached = collectionNameCache.get(collectionId);
+  if (cached !== undefined) return cached;
+  let name = "";
+  try {
+    name = (await figma.variables.getVariableCollectionByIdAsync(collectionId))?.name ?? "";
+  } catch {
+    name = "";
+  }
+  collectionNameCache.set(collectionId, name);
+  return name;
+}
+
+// Describes a variable by id; also works for library variables. A target that
+// can't be found yields an empty name and null collection rather than throwing.
+async function describeVariable(id: string): Promise<VariableRef> {
+  const cached = variableRefCache.get(id);
+  if (cached) return cached;
+  let ref: VariableRef = { name: "", collectionId: null, collectionName: null };
+  try {
+    const v = await figma.variables.getVariableByIdAsync(id);
+    if (v) {
+      ref = { name: v.name, collectionId: v.variableCollectionId, collectionName: await collectionNameFor(v.variableCollectionId) };
+    }
+  } catch {
+    // leave the empty ref
+  }
+  variableRefCache.set(id, ref);
+  return ref;
+}
+
+async function exportVariableValue(val: unknown): Promise<unknown> {
+  if (val && typeof val === "object" && (val as { type?: string }).type === "VARIABLE_ALIAS") {
+    const alias = val as { type: string; id: string };
+    const ref = await describeVariable(alias.id);
+    return { type: alias.type, id: alias.id, name: ref.name, collectionId: ref.collectionId, collectionName: ref.collectionName };
+  }
+  return val;
+}
+
 async function exportVariables() {
   const collections = await figma.variables.getLocalVariableCollectionsAsync();
   const allVars = await figma.variables.getLocalVariablesAsync();
@@ -556,7 +610,11 @@ async function exportVariables() {
     }
     for (const v of allVars) {
       if (v.variableCollectionId !== col.id) continue;
-      out.variables.push({ id: v.id, name: v.name, type: v.resolvedType, values: v.valuesByMode, description: v.description || "" });
+      const values: Record<string, unknown> = {};
+      for (const modeId of Object.keys(v.valuesByMode)) {
+        values[modeId] = await exportVariableValue(v.valuesByMode[modeId]);
+      }
+      out.variables.push({ id: v.id, name: v.name, type: v.resolvedType, values, description: v.description || "" });
     }
   }
   return out;
@@ -574,15 +632,27 @@ function cssTextTransformFor(textCase: TextCase): string {
   }
 }
 
+// The variable a text style's font family is bound to, if any. `fontFamily`
+// (the resolved value, in the file's current mode) stays as before; this adds
+// the binding so a generator can emit per-mode overrides.
+async function fontFamilyBinding(s: TextStyle): Promise<{ id: string; name: string; collectionId: string | null; collectionName: string | null } | null> {
+  const bound = s.boundVariables?.fontFamily;
+  if (!bound || !bound.id) return null;
+  const ref = await describeVariable(bound.id);
+  return { id: bound.id, name: ref.name, collectionId: ref.collectionId, collectionName: ref.collectionName };
+}
+
 async function exportTextStyles() {
   const styles = await figma.getLocalTextStylesAsync();
-  return styles.map((s) => ({
+  const fontFamilyVariables = await Promise.all(styles.map((s) => fontFamilyBinding(s)));
+  return styles.map((s, i) => ({
     id: s.id,
     name: s.name,
     description: s.description || "",
     type: "TEXT",
     category: "typography",
     fontFamily: (typeof s.fontName === "object" && "family" in s.fontName) ? s.fontName.family : "",
+    fontFamilyVariable: fontFamilyVariables[i],
     fontStyle: (typeof s.fontName === "object" && "style" in s.fontName) ? s.fontName.style : "",
     fontSize: s.fontSize ?? null,
     lineHeight: (typeof s.lineHeight === "object" && "unit" in s.lineHeight && s.lineHeight.unit !== "AUTO" && "value" in s.lineHeight) ? (s.lineHeight as { value: number }).value : null,
